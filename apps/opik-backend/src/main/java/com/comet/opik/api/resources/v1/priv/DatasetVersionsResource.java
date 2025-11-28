@@ -3,6 +3,7 @@ package com.comet.opik.api.resources.v1.priv;
 import com.comet.opik.api.DatasetVersion;
 import com.comet.opik.api.DatasetVersion.DatasetVersionPage;
 import com.comet.opik.api.DatasetVersionCreate;
+import com.comet.opik.api.DatasetVersionDiff;
 import com.comet.opik.api.DatasetVersionTag;
 import com.comet.opik.domain.DatasetVersionService;
 import com.comet.opik.infrastructure.auth.RequestContext;
@@ -18,6 +19,7 @@ import jakarta.inject.Inject;
 import jakarta.inject.Provider;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
@@ -134,5 +136,30 @@ public class DatasetVersionsResource {
                 workspaceId);
 
         return Response.noContent().build();
+    }
+
+    @GET
+    @Path("/diff")
+    @Operation(operationId = "compareDatasetVersions", summary = "Compare two dataset versions", description = "Compare two dataset versions or a version with the current draft. If 'to' parameter is omitted, compares with the current draft.", responses = {
+            @ApiResponse(responseCode = "200", description = "Diff computed successfully", content = @Content(schema = @Schema(implementation = DatasetVersionDiff.class))),
+            @ApiResponse(responseCode = "404", description = "Version not found")})
+    @RateLimited
+    public Response compareVersions(
+            @QueryParam("from") @NotBlank String fromHashOrTag,
+            @QueryParam("to") String toHashOrTag) {
+
+        String workspaceId = requestContext.get().getWorkspaceId();
+        log.info("Comparing versions for dataset='{}', from='{}', to='{}', workspace='{}'",
+                datasetId, fromHashOrTag, toHashOrTag != null ? toHashOrTag : "draft", workspaceId);
+
+        var diff = versionService.compareVersions(datasetId, fromHashOrTag, toHashOrTag);
+
+        log.info(
+                "Computed diff for dataset='{}', from='{}', to='{}': added='{}', modified='{}', deleted='{}', unchanged='{}'",
+                datasetId, fromHashOrTag, toHashOrTag != null ? toHashOrTag : "draft",
+                diff.statistics().itemsAdded(), diff.statistics().itemsModified(),
+                diff.statistics().itemsDeleted(), diff.statistics().itemsUnchanged());
+
+        return Response.ok(diff).build();
     }
 }

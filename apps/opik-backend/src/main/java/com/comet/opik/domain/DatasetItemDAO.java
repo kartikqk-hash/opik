@@ -56,6 +56,9 @@ public interface DatasetItemDAO {
 
     Mono<DatasetItemPage> getItems(DatasetItemSearchCriteria datasetItemSearchCriteria, int page, int size);
 
+    Mono<DatasetItemPage> getItems(DatasetItemSearchCriteria datasetItemSearchCriteria, int page, int size,
+            UUID versionId);
+
     Mono<DatasetItem> get(UUID id);
 
     Flux<DatasetItem> getItems(UUID datasetId, int limit, UUID lastRetrievedId);
@@ -71,6 +74,8 @@ public interface DatasetItemDAO {
 
     Mono<Void> bulkUpdate(Set<UUID> ids, List<DatasetItemFilter> filters, DatasetItemUpdate update,
             boolean mergeTags);
+
+    Flux<DatasetItemIdAndHash> getDraftItemIdsAndHashes(UUID datasetId);
 }
 
 @Singleton
@@ -91,15 +96,18 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
     private static final String MIN_DECIMAL_BOUND = "-999999999.999999999";
 
     private static final String INSERT_DATASET_ITEM = """
-            INSERT INTO dataset_items (
+            INSERT INTO <if(version)>dataset_item_versions<else>dataset_items<endif> (
                 id,
+                <if(version)>draft_item_id,<endif>
                 dataset_id,
+                <if(version)>version_id,<endif>
                 source,
                 trace_id,
                 span_id,
                 data,
                 tags,
                 created_at,
+                <if(version)>version_created_at<else>last_updated_at<endif>,
                 workspace_id,
                 created_by,
                 last_updated_by
@@ -108,12 +116,15 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
                 <items:{item |
                     (
                          :id<item.index>,
-                         :datasetId<item.index>,
+                         <if(version)>:draftItemId<item.index>,<endif>
+                         <if(version)>:datasetId<else>:datasetId<item.index><endif>,
+                         <if(version)>:versionId,<endif>
                          :source<item.index>,
                          :traceId<item.index>,
                          :spanId<item.index>,
                          :data<item.index>,
                          :tags<item.index>,
+                         <if(version)>parseDateTime64BestEffort(:createdAt<item.index>, 9)<else>now64(9)<endif>,
                          now64(9),
                          :workspace_id,
                          :createdBy<item.index>,
@@ -162,6 +173,7 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
     private static final String SELECT_DATASET_ITEMS = """
             SELECT
                 id,
+                <if(version)>draft_item_id,<endif>
                 dataset_id,
                 <if(truncate)> mapApply((k, v) -> (k, substring(replaceRegexpAll(v, '<truncate>', '"[image]"'), 1, <truncationSize>)), data) as data <else> data <endif>,
                 trace_id,
@@ -173,8 +185,9 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
                 created_by,
                 last_updated_by,
                 null AS experiment_items_array
-            FROM dataset_items
+            FROM <if(version)>dataset_item_versions<else>dataset_items<endif>
             WHERE dataset_id = :datasetId
+            <if(version)>AND version_id = :versionId<endif>
             AND workspace_id = :workspace_id
             <if(dataset_item_filters)>AND (<dataset_item_filters>)<endif>
             ORDER BY id DESC, last_updated_at DESC
@@ -204,11 +217,12 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
                 SELECT
                     id,
                     data
-                FROM dataset_items
+                FROM <if(version)>dataset_item_versions<else>dataset_items<endif>
                 WHERE dataset_id = :datasetId
+                <if(version)>AND version_id = :versionId<endif>
                 AND workspace_id = :workspace_id
                 <if(dataset_item_filters)>AND (<dataset_item_filters>)<endif>
-                ORDER BY (workspace_id, dataset_id, source, trace_id, span_id, id) DESC, last_updated_at DESC
+                ORDER BY <if(version)>(workspace_id, dataset_id, version_id, id)<else>(workspace_id, dataset_id, source, trace_id, span_id, id)<endif> DESC, last_updated_at DESC
                 LIMIT 1 BY id
             ) AS lastRows
             ;
@@ -351,10 +365,11 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
                 SELECT
                     id,
                     data
-                FROM dataset_items
+                FROM <if(version)>dataset_item_versions<else>dataset_items<endif>
                 WHERE dataset_id = :datasetId
+                <if(version)>AND version_id = :versionId<endif>
                 AND workspace_id = :workspace_id
-                ORDER BY (workspace_id, dataset_id, source, trace_id, span_id, id) DESC, last_updated_at DESC
+                ORDER BY <if(version)>(workspace_id, dataset_id, version_id, id)<else>(workspace_id, dataset_id, source, trace_id, span_id, id)<endif> DESC, last_updated_at DESC
                 LIMIT 1 BY id
             ) AS di ON di.id = ei.dataset_item_id
             <if(experiment_item_filters || feedback_scores_filters || feedback_scores_empty_filters)>
@@ -449,9 +464,10 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
                 ORDER BY (workspace_id, experiment_id, dataset_item_id, trace_id, id) DESC, last_updated_at DESC
             	LIMIT 1 BY id
             ), dataset_items_final AS (
-            	SELECT * FROM dataset_items
+            	SELECT * FROM <if(version)>dataset_item_versions<else>dataset_items<endif>
             	WHERE workspace_id = :workspace_id
             	AND id IN (SELECT dataset_item_id FROM experiment_items_scope)
+            	<if(version)>AND version_id = :versionId<endif>
             	ORDER BY id DESC, last_updated_at DESC
             	LIMIT 1 BY id
             ), feedback_scores_combined_raw AS (
@@ -627,6 +643,7 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
             )
             SELECT
                 ei.dataset_item_id AS id,
+                <if(version)>di.draft_item_id AS draft_item_id,<endif>
                 :datasetId AS dataset_id,
                 <if(truncate)> mapApply((k, v) -> (k, substring(replaceRegexpAll(v, '<truncate>', '"[image]"'), 1, <truncationSize>)), COALESCE(di.data, map())) <else> COALESCE(di.data, map()) <endif> AS data_final,
                 COALESCE(di.data, map()) AS data,
@@ -864,6 +881,16 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
             LIMIT 1 BY s.id;
             """;
 
+    private static final String SELECT_DRAFT_ITEM_IDS_AND_HASHES = """
+            SELECT
+                id,
+                data_hash
+            FROM dataset_items FINAL
+            WHERE dataset_id = :datasetId
+            AND workspace_id = :workspace_id
+            LIMIT 1 BY id
+            """;
+
     private static final String SELECT_DATASET_ITEMS_WITH_EXPERIMENT_ITEMS_STATS = String.format(
             """
                     WITH feedback_scores_combined_raw AS (
@@ -1047,6 +1074,7 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
     private final @NonNull OpikConfiguration configuration;
     private final @NonNull SortingQueryBuilder sortingQueryBuilder;
     private final @NonNull SortingFactoryDatasets sortingFactory;
+    private final @NonNull IdGenerator idGenerator;
 
     @Override
     @WithSpan
@@ -1057,16 +1085,18 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
         }
 
         return asyncTemplate.nonTransaction(connection -> mapAndInsert(
-                datasetId, items, connection, INSERT_DATASET_ITEM));
+                datasetId, null, items, connection));
     }
 
     private Mono<Long> mapAndInsert(
-            UUID datasetId, List<DatasetItem> items, Connection connection, String sqlTemplate) {
+            UUID datasetId, UUID versionId, List<DatasetItem> items, Connection connection) {
 
+        boolean isVersion = versionId != null;
         List<QueryItem> queryItems = getQueryItemPlaceHolder(items.size());
 
-        var template = TemplateUtils.newST(sqlTemplate)
-                .add("items", queryItems);
+        var template = TemplateUtils.newST(INSERT_DATASET_ITEM)
+                .add("items", queryItems)
+                .add("version", isVersion);
 
         String sql = template.render();
 
@@ -1076,23 +1106,45 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
 
             statement.bind("workspace_id", workspaceId);
 
+            if (isVersion) {
+                statement.bind("datasetId", datasetId.toString());
+                statement.bind("versionId", versionId.toString());
+            }
+
             int i = 0;
             for (DatasetItem item : items) {
                 Map<String, JsonNode> data = new HashMap<>(Optional.ofNullable(item.data()).orElse(Map.of()));
 
-                statement.bind("id" + i, item.id());
-                statement.bind("datasetId" + i, datasetId);
+                if (isVersion) {
+                    // For versions: item.id() is the new versioned ID, draftItemId is in the data field
+                    statement.bind("id" + i, item.id().toString());
+                    statement.bind("draftItemId" + i, item.draftItemId().toString());
+                    statement.bind("createdAt" + i, item.createdAt().toString());
+                } else {
+                    // For drafts: item.id() is UUID, datasetId is per-item
+                    statement.bind("id" + i, item.id());
+                    statement.bind("datasetId" + i, datasetId);
+                }
+
                 statement.bind("source" + i, item.source().getValue());
                 statement.bind("traceId" + i, DatasetItemResultMapper.getOrDefault(item.traceId()));
                 statement.bind("spanId" + i, DatasetItemResultMapper.getOrDefault(item.spanId()));
                 statement.bind("data" + i, DatasetItemResultMapper.getOrDefault(data));
                 statement.bind("tags" + i, item.tags() != null ? item.tags().toArray(String[]::new) : new String[]{});
-                statement.bind("createdBy" + i, userName);
-                statement.bind("lastUpdatedBy" + i, userName);
+
+                // For versions, preserve original creator information; for drafts, use fallback
+                if (isVersion) {
+                    statement.bind("createdBy" + i, item.createdBy());
+                    statement.bind("lastUpdatedBy" + i, item.lastUpdatedBy());
+                } else {
+                    statement.bind("createdBy" + i, Optional.ofNullable(item.createdBy()).orElse(userName));
+                    statement.bind("lastUpdatedBy" + i, Optional.ofNullable(item.lastUpdatedBy()).orElse(userName));
+                }
                 i++;
             }
 
-            Segment segment = startSegment(DATASET_ITEMS, CLICKHOUSE, "insert_dataset_items");
+            Segment segment = startSegment(DATASET_ITEMS, CLICKHOUSE,
+                    isVersion ? "insert_dataset_item_versions" : "insert_dataset_items");
 
             return Flux.from(statement.execute())
                     .flatMap(Result::getRowsUpdated)
@@ -1289,22 +1341,38 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
     @WithSpan
     public Mono<DatasetItemPage> getItems(
             @NonNull DatasetItemSearchCriteria datasetItemSearchCriteria, int page, int size) {
+        return getItems(datasetItemSearchCriteria, page, size, null);
+    }
 
+    @Override
+    @WithSpan
+    public Mono<DatasetItemPage> getItems(
+            @NonNull DatasetItemSearchCriteria datasetItemSearchCriteria, int page, int size, UUID versionId) {
+
+        boolean isVersioned = versionId != null;
         boolean hasExperimentIds = CollectionUtils.isNotEmpty(datasetItemSearchCriteria.experimentIds());
 
-        // Choose the appropriate query and segment names based on experiment IDs
+        // Versioned queries don't support experiments
+        Preconditions.checkArgument(!isVersioned || !hasExperimentIds,
+                "Versioned queries do not support experiment IDs");
+
+        // Choose the appropriate query and segment names based on experiment IDs and versioning
         String query = hasExperimentIds ? SELECT_DATASET_ITEMS_WITH_EXPERIMENT_ITEMS : SELECT_DATASET_ITEMS;
-        String summarySegmentName = hasExperimentIds
-                ? "select_dataset_items_experiments_filters_summary"
-                : "select_dataset_items_filters_summary";
-        String contentSegmentName = hasExperimentIds
-                ? "select_dataset_items_experiments_filters"
-                : "select_dataset_items_filters";
+        String summarySegmentName = isVersioned
+                ? "select_versioned_dataset_items_filters_summary"
+                : (hasExperimentIds
+                        ? "select_dataset_items_experiments_filters_summary"
+                        : "select_dataset_items_filters_summary");
+        String contentSegmentName = isVersioned
+                ? "select_versioned_dataset_items_filters"
+                : (hasExperimentIds
+                        ? "select_dataset_items_experiments_filters"
+                        : "select_dataset_items_filters");
 
         Segment segment = startSegment(DATASET_ITEMS, CLICKHOUSE, summarySegmentName);
 
         Mono<Set<Column>> columnsMono = mapColumnsField(datasetItemSearchCriteria);
-        Mono<Long> countMono = getCount(datasetItemSearchCriteria);
+        Mono<Long> countMono = getCount(datasetItemSearchCriteria, versionId);
 
         return Mono.zip(countMono, columnsMono)
                 .doFinally(signalType -> endSegment(segment))
@@ -1316,11 +1384,12 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
                     selectTemplate = ImageUtils.addTruncateToTemplate(selectTemplate,
                             datasetItemSearchCriteria.truncate());
                     selectTemplate = selectTemplate.add("truncationSize",
-                            configuration.getResponseFormatting().getTruncationSize());
+                            configuration.getResponseFormatting().getTruncationSize())
+                            .add("version", isVersioned);
 
-                    // Add sorting if present
+                    // Add sorting if present (not supported for versioned queries)
                     var finalTemplate = selectTemplate;
-                    if (datasetItemSearchCriteria.sortingFields() != null) {
+                    if (!isVersioned && datasetItemSearchCriteria.sortingFields() != null) {
                         Optional.ofNullable(sortingQueryBuilder.toOrderBySql(datasetItemSearchCriteria.sortingFields(),
                                 filterQueryBuilder
                                         .buildDatasetItemFieldMapping(datasetItemSearchCriteria.sortingFields())))
@@ -1331,13 +1400,21 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
                                 });
                     }
 
-                    var hasDynamicKeys = datasetItemSearchCriteria.sortingFields() != null
+                    var hasDynamicKeys = !isVersioned && datasetItemSearchCriteria.sortingFields() != null
                             && sortingQueryBuilder.hasDynamicKeys(datasetItemSearchCriteria.sortingFields());
 
                     var selectStatement = connection.createStatement(finalTemplate.render())
-                            .bind("datasetId", datasetItemSearchCriteria.datasetId())
+                            .bind("datasetId",
+                                    isVersioned
+                                            ? datasetItemSearchCriteria.datasetId().toString()
+                                            : datasetItemSearchCriteria.datasetId())
                             .bind("limit", size)
                             .bind("offset", (page - 1) * size);
+
+                    // Bind versionId if versioned query
+                    if (isVersioned) {
+                        selectStatement = selectStatement.bind("versionId", versionId.toString());
+                    }
 
                     // Only bind experimentIds and entityType if we have experiment IDs
                     if (hasExperimentIds) {
@@ -1368,21 +1445,36 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
                 }));
     }
 
-    private Mono<Long> getCount(DatasetItemSearchCriteria datasetItemSearchCriteria) {
-        // Choose the appropriate count query based on whether we have experiment IDs
+    private Mono<Long> getCount(DatasetItemSearchCriteria datasetItemSearchCriteria, UUID versionId) {
+        boolean isVersioned = versionId != null;
         boolean hasExperimentIds = CollectionUtils.isNotEmpty(datasetItemSearchCriteria.experimentIds());
+
+        // Choose the appropriate count query based on whether we have experiment IDs
         String countQuery = hasExperimentIds
                 ? SELECT_DATASET_ITEMS_WITH_EXPERIMENT_ITEMS_COUNT
                 : SELECT_DATASET_ITEMS_COUNT;
 
-        Segment segment = startSegment(DATASET_ITEMS, CLICKHOUSE, "select_dataset_items_filters_columns");
+        String segmentName = isVersioned
+                ? "select_versioned_dataset_items_count"
+                : "select_dataset_items_filters_columns";
+
+        Segment segment = startSegment(DATASET_ITEMS, CLICKHOUSE, segmentName);
 
         return asyncTemplate.nonTransaction(connection -> {
 
             var countTemplate = newFindTemplate(countQuery, datasetItemSearchCriteria);
+            countTemplate.add("version", isVersioned);
 
             var statement = connection.createStatement(countTemplate.render())
-                    .bind("datasetId", datasetItemSearchCriteria.datasetId());
+                    .bind("datasetId",
+                            isVersioned
+                                    ? datasetItemSearchCriteria.datasetId().toString()
+                                    : datasetItemSearchCriteria.datasetId());
+
+            // Bind versionId if versioned query
+            if (isVersioned) {
+                statement = statement.bind("versionId", versionId.toString());
+            }
 
             // Only bind experimentIds if we have them
             if (hasExperimentIds) {
@@ -1582,5 +1674,25 @@ class DatasetItemDAOImpl implements DatasetItemDAO {
                 .ifPresent(data -> statement.bind("data", DatasetItemResultMapper.getOrDefault(data)));
         Optional.ofNullable(update.tags())
                 .ifPresent(tags -> statement.bind("tags", tags.toArray(String[]::new)));
+    }
+
+    @Override
+    @WithSpan
+    public Flux<DatasetItemIdAndHash> getDraftItemIdsAndHashes(@NonNull UUID datasetId) {
+
+        log.info("Fetching draft item IDs and hashes for dataset='{}'", datasetId);
+
+        Segment segment = startSegment(DATASET_ITEMS, CLICKHOUSE, "get_draft_item_ids_and_hashes");
+
+        return asyncTemplate.stream(connection -> {
+            var statement = connection.createStatement(SELECT_DRAFT_ITEM_IDS_AND_HASHES)
+                    .bind("datasetId", datasetId.toString());
+
+            return makeFluxContextAware(bindWorkspaceIdToFlux(statement))
+                    .flatMap(result -> result.map((row, metadata) -> DatasetItemIdAndHash.builder()
+                            .itemId(UUID.fromString(row.get("id", String.class)))
+                            .dataHash(row.get("data_hash", Long.class))
+                            .build()));
+        }).doFinally(signalType -> endSegment(segment));
     }
 }
